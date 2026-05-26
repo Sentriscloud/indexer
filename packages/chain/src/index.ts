@@ -56,7 +56,8 @@ async function retry429<T>(fn: () => Promise<T>, attempts = 6): Promise<T> {
     } catch (err) {
       lastErr = err;
       const msg = String((err as Error)?.message ?? "");
-      if (!msg.includes("Status: 429") && !msg.includes("rate limit")) throw err;
+      if (!msg.includes("Status: 429") && !msg.includes("rate limit"))
+        throw err;
       // Exponential backoff: 0.5s → 1s → 2s → 4s → 8s → 16s.
       await new Promise((r) => setTimeout(r, delayMs));
       delayMs = Math.min(delayMs * 2, 16_000);
@@ -102,6 +103,37 @@ interface GrpcBlockHeader {
   hash: string;
 }
 
+type RpcQuantity = `0x${string}`;
+type RpcHash = `0x${string}`;
+
+interface RpcBlock {
+  baseFeePerGas?: RpcQuantity | null;
+  gasLimit?: RpcQuantity | null;
+  gasUsed?: RpcQuantity | null;
+  hash?: RpcHash | null;
+  miner?: `0x${string}` | null;
+  number?: RpcQuantity | null;
+  parentHash: RpcHash;
+  stateRoot?: RpcHash | null;
+  timestamp: RpcQuantity;
+  transactions: (RpcHash | { hash: RpcHash })[];
+}
+
+function quantityToBigInt(value: RpcQuantity | null | undefined): bigint {
+  return value == null ? 0n : BigInt(value);
+}
+
+function bigintToQuantity(value: bigint): RpcQuantity {
+  return `0x${value.toString(16)}`;
+}
+
+export class BlockNotFoundError extends Error {
+  constructor(readonly height: bigint) {
+    super(`Block at number "${height}" could not be found.`);
+    this.name = "BlockNotFoundError";
+  }
+}
+
 /**
  * Tip watcher backed by the side-car gRPC `GetBlock {latest:true}`. Called
  * once per `intervalMs`; emits the new tip height whenever it advances.
@@ -135,17 +167,17 @@ export interface NativeTransaction {
   block_index: number;
   block_timestamp: number;
   transaction: {
-    amount: number;     // sentri — 1 SRX = 1e8 sentri
+    amount: number; // sentri — 1 SRX = 1e8 sentri
     chain_id: number;
     data: string;
-    fee: number;        // sentri
+    fee: number; // sentri
     from_address: string; // 0x… hex OR 'COINBASE' sentinel
     nonce: number;
     public_key: string;
     signature: string;
     timestamp: number;
     to_address: string;
-    txid: string;       // bare hex, NOT 0x-prefixed
+    txid: string; // bare hex, NOT 0x-prefixed
   };
 }
 
@@ -241,13 +273,19 @@ export class SentrixClient {
     // chain genuinely doesn't have the tx.
     let delayMs = 250;
     for (let attempt = 0; attempt < 4; attempt++) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 10_000);
       try {
-        const r = await fetch(`${this.restBase}/transactions/${bareHash}`);
+        const r = await fetch(`${this.restBase}/transactions/${bareHash}`, {
+          signal: controller.signal,
+        });
         if (r.status === 404) return null;
         if (r.ok) return (await r.json()) as NativeTransaction;
         // Non-2xx, non-404 → retry. Falls through to backoff below.
       } catch {
         // Network error / aborted fetch → retry. Falls through.
+      } finally {
+        clearTimeout(timeout);
       }
       if (attempt < 3) {
         await new Promise((r) => setTimeout(r, delayMs));
@@ -284,7 +322,9 @@ export class SentrixClient {
           // proto-loader returns `index` as string when longs:String. Hash is
           // { value: Buffer }.
           const idx = BigInt(resp.index);
-          const hash = Buffer.from(resp.hash?.value ?? new Uint8Array()).toString("hex");
+          const hash = Buffer.from(
+            resp.hash?.value ?? new Uint8Array(),
+          ).toString("hex");
           resolve({ index: idx, hash });
         },
       );
@@ -323,7 +363,10 @@ export class SentrixClient {
         | { kind: "block"; height: bigint; hash: string; latencyMs: number }
         | { kind: "lagged"; skipped: bigint },
     ) => void,
-    opts: { onError?: (err: unknown) => void; onReconnect?: (attempt: number) => void } = {},
+    opts: {
+      onError?: (err: unknown) => void;
+      onReconnect?: (attempt: number) => void;
+    } = {},
   ): BlockStreamSub {
     let stopped = false;
     let backoffMs = 500;
@@ -352,7 +395,9 @@ export class SentrixClient {
           onBlock({
             kind: "block",
             height: BigInt(b.index),
-            hash: Buffer.from(b.hash?.value ?? new Uint8Array()).toString("hex"),
+            hash: Buffer.from(b.hash?.value ?? new Uint8Array()).toString(
+              "hex",
+            ),
             latencyMs,
           });
         } else if (msg.lagged) {
@@ -468,16 +513,46 @@ export class SentrixClient {
    * string entries (`typeof t === "string" → continue`), so the blocks
    * table populates fine and the transactions table stays empty until
    * the chain RPC is brought into spec OR the indexer reads tx via the
-   * REST `/transactions/<hash>` shape with a native-format adapter. See
-   * Sentriscloud/indexer issue tracker.
+   * REST `/transactions/<hash>` shape with a native-format adapter. Viem's
+   * `getBlock` parser can reject historical Sentrix block responses even
+   * when raw `eth_getBlockByNumber` succeeds, so this method intentionally
+   * stays on raw JSON-RPC and maps only the fields the indexer uses.
    */
   async getBlock(height: bigint): Promise<Block<bigint, true>> {
-    return retry429(() =>
-      this.http.getBlock({ blockNumber: height, includeTransactions: true }),
-    );
+    const block = (await retry429(() =>
+      this.http.request({
+        method: "eth_getBlockByNumber",
+        params: [bigintToQuantity(height), true],
+      }),
+    )) as RpcBlock | null;
+
+    if (!block) {
+      throw new BlockNotFoundError(height);
+    }
+
+    return {
+      baseFeePerGas:
+        block.baseFeePerGas == null
+          ? null
+          : quantityToBigInt(block.baseFeePerGas),
+      gasLimit: quantityToBigInt(block.gasLimit),
+      gasUsed: quantityToBigInt(block.gasUsed),
+      hash: block.hash ?? null,
+      miner: block.miner ?? null,
+      number: block.number == null ? null : quantityToBigInt(block.number),
+      parentHash: block.parentHash,
+      stateRoot: block.stateRoot ?? null,
+      timestamp: quantityToBigInt(block.timestamp),
+      transactions: block.transactions.map((tx) =>
+        typeof tx === "string" ? tx : { hash: tx.hash },
+      ),
+    } as Block<bigint, true>;
   }
 
-  async getLogsRange(fromBlock: bigint, toBlock: bigint): Promise<GetLogsReturnType> {
+  async getLogsRange(
+    fromBlock: bigint,
+    toBlock: bigint,
+  ): Promise<GetLogsReturnType> {
     return retry429(() => this.http.getLogs({ fromBlock, toBlock }));
   }
 
