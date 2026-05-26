@@ -23,7 +23,10 @@ import {
   tokenTransfers,
   transactions as txsTable,
 } from "@sentriscloud/indexer-db";
-import type { SentrixClient } from "@sentriscloud/indexer-chain";
+import {
+  BlockNotFoundError,
+  type SentrixClient,
+} from "@sentriscloud/indexer-chain";
 import { dispatch } from "./handlers/index.js";
 
 interface SyncOnceArgs {
@@ -49,7 +52,16 @@ export async function syncOnce(args: SyncOnceArgs): Promise<bigint> {
   log.info({ from: start.toString(), to: end.toString() }, "backfill batch");
 
   for (let h = start; h <= end; h++) {
-    await indexBlock({ db, chain, height: h, log });
+    try {
+      await indexBlock({ db, chain, height: h, log });
+    } catch (err) {
+      if (!(err instanceof BlockNotFoundError)) throw err;
+      log.warn(
+        { height: h.toString() },
+        "block missing from RPC — advancing cursor",
+      );
+      await advanceLastSynced(db, h);
+    }
   }
   return end;
 }
@@ -120,7 +132,10 @@ export async function indexBlock(args: IndexBlockArgs) {
   const natives = await mapWithConcurrency(
     txEntries,
     TX_FETCH_CONCURRENCY,
-    async (e) => ({ entry: e, native: await chain.getNativeTransaction(e.hash) }),
+    async (e) => ({
+      entry: e,
+      native: await chain.getNativeTransaction(e.hash),
+    }),
   );
 
   // ── PHASE 2: build batch INSERT row arrays.
@@ -294,7 +309,7 @@ export async function indexBlock(args: IndexBlockArgs) {
       .onConflictDoUpdate({
         target: meta.key,
         set: {
-          value: sql`excluded.value`,
+          value: sql`GREATEST(${meta.value}::numeric, excluded.value::numeric)::text`,
           updatedAt: sql`excluded.updated_at`,
         },
       });
@@ -313,3 +328,19 @@ async function readLastSynced(db: DbClient): Promise<bigint> {
   return BigInt(rows[0].value);
 }
 
+async function advanceLastSynced(db: DbClient, height: bigint): Promise<void> {
+  await db
+    .insert(meta)
+    .values({
+      key: "last_synced_height",
+      value: height.toString(),
+      updatedAt: BigInt(Math.floor(Date.now() / 1000)),
+    })
+    .onConflictDoUpdate({
+      target: meta.key,
+      set: {
+        value: sql`GREATEST(${meta.value}::numeric, excluded.value::numeric)::text`,
+        updatedAt: sql`excluded.updated_at`,
+      },
+    });
+}

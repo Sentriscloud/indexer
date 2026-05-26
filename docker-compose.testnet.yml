@@ -37,10 +37,13 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    network_mode: host
     environment:
-      INDEXER_DATABASE_URL: ${INDEXER_DATABASE_URL:?env required}
+      INDEXER_DATABASE_URL: postgres://${POSTGRES_USER:?env required}:${POSTGRES_PASSWORD:?env required}@127.0.0.1:5433/${POSTGRES_DB:?env required}
       INDEXER_NETWORK: testnet
       INDEXER_HEALTH_PORT: 8084
+      INDEXER_RPC_HTTP_URL: http://127.0.0.1:9545/rpc
+      INDEXER_RPC_WS_URL: ws://127.0.0.1:9545/ws
       LOG_LEVEL: info
       # Bumped from default 50 — testnet currently 2.5M blocks ahead of the
       # backfill cursor; at 50/batch the catch-up ETA is ~70h. 500/batch
@@ -48,13 +51,14 @@ services:
       # (each block fetch is independent and our retry429 wrapper handles
       # transient 429/502s anyway).
       INDEXER_BATCH_SIZE: "500"
-    ports:
-      - "127.0.0.1:8084:8084"
-    # Override the Dockerfile's built-in healthcheck — the image bakes
-    # `wget http://127.0.0.1:8082/health` (mainnet default) but the
-    # testnet stack runs the worker on 8084 via INDEXER_HEALTH_PORT.
+    # Keep an explicit compose healthcheck for testnet; the worker listens
+    # on 8084 via INDEXER_HEALTH_PORT.
     healthcheck:
-      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:8084/health || exit 1"]
+      test:
+        [
+          "CMD-SHELL",
+          "wget --no-verbose --tries=1 --spider http://127.0.0.1:8084/health || exit 1",
+        ]
       interval: 30s
       timeout: 5s
       start_period: 20s
@@ -80,7 +84,11 @@ services:
     # Same Dockerfile-port-mismatch story as the worker — bake-time
     # default is 8081, testnet runs on 8083 via API_PORT env.
     healthcheck:
-      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:8083/health || exit 1"]
+      test:
+        [
+          "CMD-SHELL",
+          "wget --no-verbose --tries=1 --spider http://127.0.0.1:8083/health || exit 1",
+        ]
       interval: 30s
       timeout: 5s
       start_period: 15s

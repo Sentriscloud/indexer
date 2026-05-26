@@ -51,6 +51,6 @@ WORKDIR /app/apps/indexer
 EXPOSE 8082
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD wget --no-verbose --tries=1 --spider http://127.0.0.1:8082/health || exit 1
+  CMD wget --no-verbose --tries=1 --spider "http://127.0.0.1:${INDEXER_HEALTH_PORT:-8082}/health" || exit 1
 
 CMD ["npx", "tsx", "src/index.ts"]
